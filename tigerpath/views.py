@@ -238,6 +238,7 @@ JUNCTION_EVAL_CACHE_TIMEOUT = 3600       # per-course detail cache: 1 hour
 JUNCTION_EVAL_CACHE_VERSION = "v5"       # bump to bust stale per-course entries
 JUNCTION_COURSES_ALL_CACHE_KEY = "junction_courses_all_v1"
 JUNCTION_COURSES_ALL_CACHE_TIMEOUT = 6 * 3600  # courses/all cache: 6 hours
+JUNCTION_COURSES_ALL_RETRY_SECONDS = 60       # wait this long after a failure
 
 
 def _junction_get(path, timeout):
@@ -318,9 +319,11 @@ def get_course_details(request, course_id):
                 courses_all = all_resp.json().get("data", [])
                 cache.set(JUNCTION_COURSES_ALL_CACHE_KEY, courses_all, JUNCTION_COURSES_ALL_CACHE_TIMEOUT)
             except Exception as e:
-                # Not cached, so one failed request can't hide this for six hours.
+                # Remembered briefly: long enough that a hanging engine can't tie up
+                # every worker, short enough to recover soon after it does.
                 logger.error("Could not load TigerJunction courses: %s", e)
                 courses_all = []
+                cache.set(JUNCTION_COURSES_ALL_CACHE_KEY, courses_all, JUNCTION_COURSES_ALL_RETRY_SECONDS)
 
         instructors_by_term = {}
         has_pdf = False

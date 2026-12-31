@@ -367,13 +367,16 @@ class JunctionEngineClientTest(TestCase):
             self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer test-token")
             self.assertFalse(call.kwargs["allow_redirects"])
 
-    def test_a_refused_course_list_is_not_cached(self):
-        with patch("tigerpath.views.requests.get", side_effect=self._engine(401)):
+    def test_a_failed_course_list_is_remembered_only_briefly(self):
+        with (
+            patch("tigerpath.views.requests.get", side_effect=self._engine(401)) as get,
+            patch("tigerpath.views.cache.set", wraps=cache.set) as cache_set,
+        ):
             self.client.get("/api/v1/get_course_details/002051/")
-        with patch("tigerpath.views.requests.get", side_effect=self._engine(200)):
-            response = self.client.get("/api/v1/get_course_details/002054/")
-        self.assertEqual(response.status_code, 200)
-        self.assertIsNotNone(cache.get("junction_courses_all_v1"))
+            self.client.get("/api/v1/get_course_details/002054/")
+        course_list_requests = [c for c in get.call_args_list if c.args[0].endswith("/all")]
+        self.assertEqual(len(course_list_requests), 1)
+        cache_set.assert_any_call("junction_courses_all_v1", [], 60)
 
     def test_a_course_id_cannot_reach_another_route(self):
         with patch("tigerpath.views.requests.get", side_effect=self._engine(200)) as get:
