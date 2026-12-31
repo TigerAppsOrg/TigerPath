@@ -106,6 +106,10 @@ if DATABASES.get("default"):
         DATABASES["default"]["OPTIONS"].setdefault("connect_timeout", 5)
 
 
+# Read-only token for course data from the TigerJunction engine
+JUNCTION_ENGINE_TOKEN = os.getenv("JUNCTION_ENGINE_TOKEN", "").strip()
+
+
 # Caching
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
 CACHE_DEFAULT_TIMEOUT = int(os.getenv("CACHE_DEFAULT_TIMEOUT", "300"))

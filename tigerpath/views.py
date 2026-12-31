@@ -1,5 +1,6 @@
 import itertools
 import json
+import logging
 import re
 import hashlib
 import time
@@ -19,6 +20,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth.models import User
 from functools import wraps
+from urllib.parse import quote
 
 from . import forms, models, utils
 from .majors_and_certificates.scripts.university_info import LANG_DEPTS
@@ -29,6 +31,8 @@ from .majors_and_certificates.scripts.verifier import (
     get_courses_by_path,
     list_minor_definitions,
 )
+
+logger = logging.getLogger(__name__)
 
 SEARCH_RESULT_LIMIT = 200
 MAX_PLANS_PER_USER = 5
@@ -234,6 +238,33 @@ JUNCTION_EVAL_CACHE_TIMEOUT = 3600       # per-course detail cache: 1 hour
 JUNCTION_EVAL_CACHE_VERSION = "v5"       # bump to bust stale per-course entries
 JUNCTION_COURSES_ALL_CACHE_KEY = "junction_courses_all_v1"
 JUNCTION_COURSES_ALL_CACHE_TIMEOUT = 6 * 3600  # courses/all cache: 6 hours
+JUNCTION_COURSES_ALL_RETRY_SECONDS = 60       # wait this long after a failure
+
+
+def _junction_get(path, timeout):
+    """GET a course-data route on the TigerJunction engine, which needs a token."""
+    response = requests.get(
+        f"{JUNCTION_ENGINE_BASE_URL}{path}",
+        timeout=timeout,
+        headers={
+            "User-Agent": "TigerPath/1.0",
+            "Authorization": f"Bearer {settings.JUNCTION_ENGINE_TOKEN}",
+        },
+        # Never carry the token to another host.
+        allow_redirects=False,
+    )
+    if response.status_code in (401, 503):
+        logger.error(
+            "TigerJunction engine refused %s (%s): check JUNCTION_ENGINE_TOKEN",
+            path,
+            response.status_code,
+        )
+    return response
+
+
+def _junction_evaluations(course_id):
+    # Course ids reach here from the browser, so keep them inside this route.
+    return _junction_get(f"/api/evaluations/{quote(str(course_id), safe='')}", timeout=5)
 
 
 def _term_code_to_name(code):
@@ -257,9 +288,6 @@ def _term_code_to_name(code):
 
 @login_required
 def get_course_details(request, course_id):
-    import logging
-    logger = logging.getLogger(__name__)
-
     empty = {
         "has_pdf": False, "dists": [], "offerings": [],
         "quality_rating": None, "comments": [], "comments_semester": None, "description": "",
@@ -271,11 +299,7 @@ def get_course_details(request, course_id):
         return JsonResponse(cached)
 
     try:
-        eval_resp = requests.get(
-            f"{JUNCTION_ENGINE_BASE_URL}/api/evaluations/{course_id}",
-            timeout=5,
-            headers={"User-Agent": "TigerPath/1.0"},
-        )
+        eval_resp = _junction_evaluations(course_id)
         if eval_resp.status_code != 200:
             return JsonResponse(empty)
 
@@ -290,15 +314,16 @@ def get_course_details(request, course_id):
         courses_all = cache.get(JUNCTION_COURSES_ALL_CACHE_KEY)
         if courses_all is None:
             try:
-                all_resp = requests.get(
-                    f"{JUNCTION_ENGINE_BASE_URL}/api/courses/all",
-                    timeout=30,
-                    headers={"User-Agent": "TigerPath/1.0"},
-                )
-                courses_all = all_resp.json().get("data", []) if all_resp.status_code == 200 else []
-            except Exception:
+                all_resp = _junction_get("/api/courses/all", timeout=30)
+                all_resp.raise_for_status()
+                courses_all = all_resp.json().get("data", [])
+                cache.set(JUNCTION_COURSES_ALL_CACHE_KEY, courses_all, JUNCTION_COURSES_ALL_CACHE_TIMEOUT)
+            except Exception as e:
+                # Remembered briefly: long enough that a hanging engine can't tie up
+                # every worker, short enough to recover soon after it does.
+                logger.error("Could not load TigerJunction courses: %s", e)
                 courses_all = []
-            cache.set(JUNCTION_COURSES_ALL_CACHE_KEY, courses_all, JUNCTION_COURSES_ALL_CACHE_TIMEOUT)
+                cache.set(JUNCTION_COURSES_ALL_CACHE_KEY, courses_all, JUNCTION_COURSES_ALL_RETRY_SECONDS)
 
         instructors_by_term = {}
         has_pdf = False
@@ -359,11 +384,7 @@ def _fetch_quality_rating(course_id):
     if cached is not None:
         return course_id, cached.get("quality_rating")
     try:
-        eval_resp = requests.get(
-            f"{JUNCTION_ENGINE_BASE_URL}/api/evaluations/{course_id}",
-            timeout=5,
-            headers={"User-Agent": "TigerPath/1.0"},
-        )
+        eval_resp = _junction_evaluations(course_id)
         if eval_resp.status_code != 200:
             return course_id, None
         evaluations = eval_resp.json().get("data", [])

@@ -1,8 +1,10 @@
 import json
 import pathlib
+from unittest.mock import Mock, patch
 
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.core.cache import cache
+from django.test import TestCase, override_settings
 
 from tigerpath import forms
 from tigerpath.majors_and_certificates.scripts.verifier import list_minor_definitions
@@ -328,3 +330,59 @@ class SchedulePlanApiTest(TestCase):
         response = self.client.get("/api/v1/get_requirements/")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), [])
+
+
+@override_settings(JUNCTION_ENGINE_TOKEN="test-token")
+class JunctionEngineClientTest(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        user = User.objects.create_user(username="engineuser", password="testpass")
+        self.client.force_login(user)
+
+    @staticmethod
+    def _response(status, data=None):
+        response = Mock(status_code=status)
+        response.json.return_value = {"data": data or []}
+        response.raise_for_status.side_effect = None if status == 200 else Exception(status)
+        return response
+
+    def _engine(self, courses_status):
+        def get(url, **kwargs):
+            if url.endswith("/api/courses/all"):
+                return self._response(
+                    courses_status,
+                    [{"listingId": "002051", "term": 1264, "dists": ["QCR"], "instructors": []}],
+                )
+            return self._response(200, [{"evalTerm": "1264", "rating": 4.5, "comments": []}])
+
+        return get
+
+    def test_sends_the_token_on_every_request(self):
+        with patch("tigerpath.views.requests.get", side_effect=self._engine(200)) as get:
+            response = self.client.get("/api/v1/get_course_details/002051/")
+        self.assertEqual(response.json()["dists"], ["QCR"])
+        self.assertEqual(get.call_count, 2)
+        for call in get.call_args_list:
+            self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer test-token")
+            self.assertFalse(call.kwargs["allow_redirects"])
+
+    def test_a_failed_course_list_is_remembered_only_briefly(self):
+        with (
+            patch("tigerpath.views.requests.get", side_effect=self._engine(401)) as get,
+            patch("tigerpath.views.cache.set", wraps=cache.set) as cache_set,
+        ):
+            self.client.get("/api/v1/get_course_details/002051/")
+            self.client.get("/api/v1/get_course_details/002054/")
+        course_list_requests = [c for c in get.call_args_list if c.args[0].endswith("/all")]
+        self.assertEqual(len(course_list_requests), 1)
+        cache_set.assert_any_call("junction_courses_all_v1", [], 60)
+
+    def test_a_course_id_cannot_reach_another_route(self):
+        with patch("tigerpath.views.requests.get", side_effect=self._engine(200)) as get:
+            self.client.post(
+                "/api/v1/get_quality_ratings/",
+                json.dumps({"ids": ["../courses/all"]}),
+                content_type="application/json",
+            )
+        self.assertTrue(get.call_args.args[0].endswith("/api/evaluations/..%2Fcourses%2Fall"))
